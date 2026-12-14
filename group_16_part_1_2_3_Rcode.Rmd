@@ -1,0 +1,908 @@
+---
+title: "NHANES 2021-2023 - analysis dataset: blood lead and systolic blood pressure"
+author: "Group 16"
+
+---
+
+```{r libraries}
+install.packages("tidyverse")
+install.packages("knitr")
+library(tidyverse)
+library(knitr)
+```
+### PART 1: preprocessing ###
+
+# Read the data
+
+```{r read}
+data_file <- "NHANES_20212023_merged_filtered 1.csv"   # change if your file has another name
+
+if (!file.exists(data_file)) {
+  stop("File not found in ", getwd(), ". Put the CSV next to this .Rmd file ",
+       "or use Session > Set Working Directory > To Source File Location.")
+}
+
+nhanes_raw <- read_csv(data_file, guess_max = Inf)
+
+# check: we expect 11933 rows and 486 columns
+dim(nhanes_raw)
+stopifnot("RIDAGEYR" %in% names(nhanes_raw))
+```
+
+# The 20 selected features
+
+| # | NHANES variable | Meaning | Role |
+|---|---|---|---|
+| 1 | `LBXBPB` | blood lead (µg/dL) | exposure |
+| 2 | `BPXOSY1-3` | systolic blood pressure (mmHg) | outcome |
+| 3 | `RIDAGEYR` | age (years) | confounder + selection (≥ 20) |
+| 4 | `RIAGENDR` | sex | confounder |
+| 5 | `BMXBMI` | body mass index (kg/m²) | confounder |
+| 6 | `BMXHT` | standing height (cm) | descriptive |
+| 7 | `LBXCOT` | serum cotinine (ng/mL) = smoking | confounder |
+| 8 | `DMDMARTZ` | marital status | socio-economic status |
+| 9 | `DMDEDUC2` | education level | socio-economic status |
+| 10 | `INDFMPIR` | income-to-poverty ratio | socio-economic status |
+| 11 | `ALQ111` + `ALQ121` | alcohol use | confounder |
+| 12 | `LBXTC` | total cholesterol (mg/dL) | confounder |
+| 13 | `LBXGH` | HbA1c (%) = diabetes | confounder |
+| 14 | `LBXSCR` | serum creatinine (mg/dL) = kidney function | confounder |
+| 15 | `LBXHSCRP` | high-sensitivity C-reactive protein (mg/L) = inflammation | confounder |
+| 16 | `DMDHHSIZ` | household size | socio-economic status |
+| 17 | `RIDRETH3` | race / Hispanic origin | confounder |
+| 18 | `DMDBORN4` | country of birth (USA vs. other) | confounder |
+| 19 | `LBXBCD` | blood cadmium (µg/L) | confounder (co-exposure: second heavy metal, also from tobacco smoke) |
+| 20 | `LBDHDD` | HDL cholesterol (mg/dL) | confounder |
+
+
+# Select the participants
+
+* adults: age >= 20 
+* examined in the mobile exam centre (`RIDSTATR = 2`)
+* no pregnant women: removed (`RIDEXPRG = 1`) or (`URXPREG = 1`)
+
+```{r participants}
+step1_age_filter <- nhanes_raw %>% filter(RIDAGEYR >= 20)
+step2_interview_physical <- step1_age_filter %>% filter(RIDSTATR == 2)
+step3_no_pregnant <- step2_interview_physical %>% filter(!(RIDEXPRG %in% 1), !(URXPREG %in% 1))   # NA is kept (men, older women)
+
+# check: how do the two pregnancy variables agree?
+step2_interview_physical %>% count(RIDEXPRG, URXPREG)
+
+flow <- tibble(step = c("all participants",
+                        "age >= 20 years",
+                        "examined in the exam centre",
+                        "not pregnant (RIDEXPRG and URXPREG)"),
+               n = c(nrow(nhanes_raw), nrow(step1_age_filter), nrow(step2_interview_physical), nrow(step3_no_pregnant)))
+flow
+```
+# Check the log transformations
+
+```{r skewness}
+skew <- function(x) {
+  x <- x[!is.na(x)]
+  mean((x - mean(x))^3) / sd(x)^3
+}
+
+check <- step3_no_pregnant %>%
+  transmute(lead = LBXBPB, cadmium = LBXBCD, cotinine = LBXCOT,
+            crp = LBXHSCRP, creatinine = LBXSCR, hba1c = LBXGH,
+            bmi = BMXBMI, hdl = LBDHDD, cholesterol = LBXTC,
+            sbp = rowMeans(across(c(BPXOSY1, BPXOSY2, BPXOSY3)), na.rm = TRUE))
+
+tibble(variable = c("lead", "cadmium", "cotinine", "crp", "creatinine", "hba1c",
+                    "bmi", "hdl", "cholesterol", "sbp"),
+       skew_raw = map_dbl(variable, ~ skew(check[[.x]])),
+       skew_log = map_dbl(variable, ~ skew(log(check[[.x]])))) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)),
+         log_used = variable %in% c("lead", "cadmium", "cotinine", "crp", "creatinine")) %>%
+  kable()
+```
+
+* lead, cadmium, cotinine, CRP, creatinine: skewness -> need log transformation
+
+```{r transform_check, fig.height = 12, fig.width = 8}
+check %>%
+  transmute(lead, log2_lead = log2(lead),
+            cadmium, log2_cadmium = log2(cadmium),
+            cotinine, log10_cotinine = log10(cotinine),
+            crp, log2_crp = log2(crp),
+            creatinine, log2_creatinine = log2(creatinine)) %>%
+  pivot_longer(everything()) %>%
+  mutate(name = factor(name, levels = c("lead", "log2_lead", "cadmium", "log2_cadmium",
+                                        "cotinine", "log10_cotinine",
+                                        "crp", "log2_crp", "creatinine", "log2_creatinine"))) %>%
+  drop_na() %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 50, fill = "darkblue", alpha = 0.6) +
+  facet_wrap(~ name, scales = "free", ncol = 2) +
+  theme_classic() +
+  labs(x = "", y = "number of participants",
+       title = "Raw (left) vs. log-transformed (right)")
+```
+
+# Make the variables
+
+```{r variables}
+nhanes_sel <- step3_no_pregnant %>%
+  mutate(
+    # outcome: mean of the 3 readings
+    sbp = rowMeans(across(c(BPXOSY1, BPXOSY2, BPXOSY3)), na.rm = TRUE),
+    sbp = if_else(is.nan(sbp), NA_real_, sbp),          # no reading at all -> NA
+
+    #exposure
+    lead      = LBXBPB,
+    log2_lead = log2(LBXBPB),
+
+    #second heavy metal (same blood sample as lead)
+    cadmium      = LBXBCD,
+    log2_cadmium = log2(LBXBCD),
+
+    #demography
+    age = RIDAGEYR,
+    sex = factor(RIAGENDR, levels = c(1, 2), labels = c("male", "female")),
+
+    #body
+    bmi    = BMXBMI,
+    height = BMXHT,
+
+    #smoking via cotinine
+    cotinine       = LBXCOT,
+    log10_cotinine = log10(LBXCOT),
+    smoker = factor(if_else(LBXCOT >= 3, "smoker", "non-smoker"),
+                    levels = c("non-smoker", "smoker")),
+
+    #socio-economic status
+    marital_status = factor(if_else(DMDMARTZ %in% c(77, 99), NA_real_, DMDMARTZ),
+                            levels = 1:3,
+                            labels = c("married/living with partner",
+                                       "widowed/divorced/separated",
+                                       "never married")),
+    education = factor(if_else(DMDEDUC2 %in% c(7, 9), NA_real_, DMDEDUC2),
+                       levels = 1:5,
+                       labels = c("< 9th grade", "9-11th grade", "high school",
+                                  "some college", "college graduate")),
+    pir = INDFMPIR,                                  
+
+    #never drank (ALQ111 = 2) -> 0; refused / don't know -> NA
+    alq = case_when(ALQ111 == 2           ~ 0,
+                    ALQ121 %in% c(77, 99) ~ NA_real_,
+                    TRUE                  ~ ALQ121),
+    # alcohol as a number 1-4 (ordinal: 1 = least, 4 = most drinking)
+    alcohol = case_when(alq == 0      ~ 1,    # none past year
+                        alq %in% 6:10 ~ 2,    # less than weekly
+                        alq %in% 3:5  ~ 3,    # 1-4 times a week
+                        alq %in% 1:2  ~ 4),   # (nearly) daily
+    # the same variable with names, for tables and plots
+    alcohol_cat = factor(alcohol, levels = 1:4,
+                         labels = c("none past year", "less than weekly",
+                                    "1-4 times a week", "(nearly) daily")),
+
+    #cholesterol
+    cholesterol = LBXTC,
+    hdl         = LBDHDD,
+
+    #diabetes: HbA1c raw + indicator (HbA1c >= 6.5 % = diabetes, ADA criterion)
+    hba1c    = LBXGH,
+    diabetes = factor(if_else(LBXGH >= 6.5, "yes", "no"), levels = c("no", "yes")),
+
+    #kidney function
+    creatinine      = LBXSCR,
+    log2_creatinine = log2(LBXSCR),
+
+    #inflammation
+    crp      = LBXHSCRP,
+    log2_crp = log2(LBXHSCRP),
+
+    #household and origin
+    household_size = DMDHHSIZ,                          # 7 = 7 or more persons
+    ethnicity = factor(RIDRETH3, levels = c(3, 1, 2, 4, 6, 7),
+                       labels = c("non-Hispanic White", "Mexican American",
+                                  "other Hispanic", "non-Hispanic Black",
+                                  "non-Hispanic Asian", "other / multiracial")),
+    born_usa = factor(if_else(DMDBORN4 %in% c(77, 99), NA_real_, DMDBORN4),
+                      levels = c(1, 2), labels = c("USA", "outside USA"))
+  ) %>%
+  select(SEQN, sbp, lead, log2_lead, cadmium, log2_cadmium, age, sex, bmi, height,
+         cotinine, log10_cotinine, smoker,
+         marital_status, education, pir, household_size, ethnicity, born_usa,
+         alcohol, alcohol_cat, cholesterol, hdl,
+         hba1c, diabetes, creatinine, log2_creatinine, crp, log2_crp)
+
+dim(nhanes_sel)
+summary(nhanes_sel)
+```
+
+
+# Check the recoded categories
+
+no 7, 9, 77 or 99 left
+
+```{r categories}
+nhanes_sel %>% count(marital_status)
+nhanes_sel %>% count(education)
+nhanes_sel %>% count(alcohol, alcohol_cat)   # 1-4 must match the names
+nhanes_sel %>% count(smoker)
+nhanes_sel %>% count(diabetes)
+nhanes_sel %>% count(ethnicity)
+nhanes_sel %>% count(born_usa)
+nhanes_sel %>% count(household_size)
+```
+
+# Outliers
+
+## Boxplots
+
+```{r outlier_boxplots, fig.height = 7}
+numeric_vars <- c("sbp", "log2_lead", "log2_cadmium", "age", "bmi", "height", "log10_cotinine",
+                  "pir", "cholesterol", "hdl", "hba1c", "log2_creatinine",
+                  "log2_crp", "household_size")
+
+nhanes_sel %>%
+  select(all_of(numeric_vars)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  drop_na() %>%
+  ggplot(aes(x = "", y = value)) +
+  geom_boxplot(fill = "lightblue", outlier.alpha = 0.3) +
+  facet_wrap(~ variable, scales = "free", ncol = 5) +
+  theme_classic() +
+  labs(title = "Boxplots of the numerical variables", x = "", y = "value")
+```
+
+## How many values are outside the boxplot whiskers (1.5 × IQR)?
+
+```{r outlier_table}
+nhanes_sel %>%
+  select(all_of(numeric_vars)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  group_by(variable) %>%
+  summarise(min = min(value, na.rm = TRUE),
+            Q1  = quantile(value, 0.25, na.rm = TRUE),
+            Q3  = quantile(value, 0.75, na.rm = TRUE),
+            max = max(value, na.rm = TRUE),
+            lower_limit = Q1 - 1.5 * IQR(value, na.rm = TRUE),
+            upper_limit = Q3 + 1.5 * IQR(value, na.rm = TRUE),
+            n_outside   = sum(value < lower_limit | value > upper_limit, na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
+  kable()
+```
+
+## Decision
+
+| SBP | 60 - 270 mmHg | 
+| BMI | 12 - 80 kg/m² |
+| height | 120 - 220 cm |
+| lead, cadmium, cotinine, CRP, creatinine | > 0 | |
+
+```{r outlier_clean}
+plausible <- function(x, low, high) if_else(x < low | x > high, NA_real_, x)
+
+nhanes_clean <- nhanes_sel %>%
+  mutate(
+    sbp    = plausible(sbp, 60, 270),
+    bmi    = plausible(bmi, 12, 80),
+    height = plausible(height, 120, 220),
+    across(c(lead, cadmium, cotinine, crp, creatinine), ~ if_else(.x <= 0, NA_real_, .x)),
+    # recompute the logs after cleaning
+    log2_lead       = log2(lead),
+    log2_cadmium    = log2(cadmium),
+    log10_cotinine  = log10(cotinine),
+    log2_crp        = log2(crp),
+    log2_creatinine = log2(creatinine)
+  )
+
+# how many values were set to NA by the cleaning?
+tibble(variable  = c("sbp", "bmi", "height", "lead", "cadmium", "cotinine", "crp", "creatinine"),
+       n_removed = map_int(variable, ~ sum(is.na(nhanes_clean[[.x]])) -
+                                       sum(is.na(nhanes_sel[[.x]])))) %>%
+  kable()
+```
+one value of BMI is removed
+
+# Missing values
+
+```{r missing}
+nhanes_clean %>%
+  summarise(across(everything(), ~ round(mean(is.na(.x)) * 100, 1))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "pct_missing") %>%
+  arrange(desc(pct_missing))
+```
+
+# Analysis dataset (complete cases)
+
+```{r complete_cases}
+model_vars <- c("sbp", "log2_lead", "log2_cadmium", "age", "sex", "bmi", "height", "smoker",
+                "marital_status", "education", "pir", "alcohol",
+                "cholesterol", "hdl", "hba1c", "log2_creatinine", "log2_crp",
+                "household_size", "ethnicity", "born_usa")
+
+analysis <- nhanes_clean %>% drop_na(all_of(model_vars))
+
+flow <- flow %>%
+  bind_rows(tibble(step = "complete data on all analysis variables", n = nrow(analysis)))
+kable(flow)
+
+# how many participants each variable costs (on its own)
+tibble(variable  = model_vars,
+       n_missing = map_int(model_vars, ~ sum(is.na(nhanes_clean[[.x]])))) %>%
+  arrange(desc(n_missing)) %>%
+  kable()
+```
+
+# Overview of all changes per feature
+
+```{r overview_table, echo = FALSE}
+tribble(
+  ~`#`, ~Feature, ~`NHANES variable(s)`, ~`What we changed`, ~Why,
+  1,  "Blood lead", "LBXBPB", "kept raw + new variable log2_lead", "very right-skewed (skew ≈ 16); log2 = effect per doubling of lead",
+  2,  "Systolic blood pressure", "BPXOSY1-3", "mean of the 3 readings (sbp); plausible range 60-270 mmHg", "one value per person, more reliable than one reading",
+  3,  "Age", "RIDAGEYR", "selection age ≥ 20; no change", "adults only; 80 = 80 years or older (top-coded)",
+  4,  "Sex", "RIAGENDR", "factor male / female (reference = male)", "1/2 is a code, not a number",
+  5,  "BMI", "BMXBMI", "plausible range 12-80 kg/m²", "remove measurement errors only",
+  6,  "Height", "BMXHT", "plausible range 120-220 cm", "remove measurement errors only",
+  7,  "Smoking", "LBXCOT", "log10_cotinine + smoker yes/no (cotinine ≥ 3 ng/mL)", "bimodal; objective measure of smoking",
+  8,  "Marital status", "DMDMARTZ", "77/99 → NA; factor with 3 levels", "77/99 = refused / don't know",
+  9,  "Education", "DMDEDUC2", "7/9 → NA; factor with 5 levels", "7/9 = refused / don't know",
+  10, "Income-to-poverty ratio", "INDFMPIR", "no change", "continuous 0-5 (5 = 5 or more)",
+  11, "Alcohol", "ALQ111 + ALQ121", "merged to 4 categories, coded 1-4: 1 = none past year (incl. never drinkers), 2 = less than weekly, 3 = 1-4 times a week, 4 = (nearly) daily; 77/99 → NA", "ALQ121 has 10 reversed codes; never drinkers (ALQ111 = 2) did not get ALQ121",
+  12, "Total cholesterol", "LBXTC", "no change", "close to normal",
+  13, "Diabetes", "LBXGH", "HbA1c raw + diabetes yes/no (HbA1c ≥ 6.5 %)", "log does not remove the skew; 6.5 % is the clinical cut-off",
+  14, "Kidney function", "LBXSCR", "log2_creatinine", "very right-skewed (skew ≈ 15)",
+  15, "Inflammation", "LBXHSCRP", "log2_crp", "very right-skewed (skew ≈ 8)",
+  16, "Household size", "DMDHHSIZ", "no change (numeric 1-7)", "7 = 7 or more persons",
+  17, "Ethnicity", "RIDRETH3", "factor with 6 levels (reference = non-Hispanic White)", "codes are categories; largest group as reference",
+  18, "Country of birth", "DMDBORN4", "factor USA / outside USA (77/99 → NA)", "1/2 is a code",
+  19, "Blood cadmium", "LBXBCD", "kept raw + new variable log2_cadmium", "right-skewed (skew ≈ 5 → 0.6 after log); 45 values below the detection limit were already filled in by NHANES (LOD/√2)",
+  20, "HDL cholesterol", "LBDHDD", "no change", "skew ≈ 1, no transformation needed",
+  NA, "Pregnancy (selection only)", "RIDEXPRG + URXPREG", "pregnant women removed (either variable = 1); not a feature", "pregnancy changes blood pressure and blood volume; after removal everybody has the same value"
+) %>%
+  kable()
+```
+
+# Save
+
+```{r save}
+write_csv(nhanes_clean, "NHANES_lead_bp_selection.csv")
+write_csv(analysis,     "NHANES_lead_bp_analysis.csv")   
+```
+
+
+### PART 2: multivariable model ###
+
+```{r libraries}
+install.packages(c("car", "knitr")) 
+library(car)      
+library(knitr)    
+```
+
+#Read the analysis dataset
+
+```{r read}
+# write_csv stores factors as text: make the factors again, with the right reference level
+make_factors <- function(df) {
+  df %>% mutate(
+    sex            = factor(sex, levels = c("male", "female")),
+    smoker         = factor(smoker, levels = c("non-smoker", "smoker")),
+    marital_status = factor(marital_status, levels = c("married/living with partner",
+                                                       "widowed/divorced/separated",
+                                                       "never married")),
+    education      = factor(education, levels = c("< 9th grade", "9-11th grade", "high school",
+                                                  "some college", "college graduate")),
+    alcohol_cat    = factor(alcohol_cat, levels = c("none past year", "less than weekly",
+                                                    "1-4 times a week", "(nearly) daily")),
+    ethnicity      = factor(ethnicity, levels = c("non-Hispanic White", "Mexican American",
+                                                  "other Hispanic", "non-Hispanic Black",
+                                                  "non-Hispanic Asian", "other / multiracial")),
+    born_usa       = factor(born_usa, levels = c("USA", "outside USA")),
+    diabetes       = factor(diabetes, levels = c("no", "yes")))
+}
+
+analysis  <- read_csv("NHANES_lead_bp_analysis.csv")  %>% make_factors()
+selection <- read_csv("NHANES_lead_bp_selection.csv") %>% make_factors()
+
+nrow(analysis)   
+```
+
+## Are the included participants different from the excluded ones?
+
+```{r included_vs_excluded}
+selection %>%
+  mutate(group = if_else(SEQN %in% analysis$SEQN, "included", "excluded")) %>%
+  group_by(group) %>%
+  summarise(n            = n(),
+            mean_age     = round(mean(age), 1),
+            pct_female   = round(mean(sex == "female") * 100, 1),
+            median_lead  = round(median(lead, na.rm = TRUE), 2),
+            mean_sbp     = round(mean(sbp, na.rm = TRUE), 1)) %>%
+  kable()
+```
+
+The excluded group is clearly different (for example older, or a higher blood lead).
+
+# Describe the data (Table 1)
+
+```{r table1}
+analysis %>%
+  group_by(sex) %>%
+  summarise(n = n(),
+            `age, mean (SD)`        = sprintf("%.1f (%.1f)", mean(age), sd(age)),
+            `SBP, mean (SD)`        = sprintf("%.1f (%.1f)", mean(sbp), sd(sbp)),
+            `lead, median (IQR)`    = sprintf("%.2f (%.2f-%.2f)", median(lead),
+                                              quantile(lead, .25), quantile(lead, .75)),
+            `cadmium, median (IQR)` = sprintf("%.2f (%.2f-%.2f)", median(cadmium),
+                                              quantile(cadmium, .25), quantile(cadmium, .75)),
+            `BMI, mean (SD)`        = sprintf("%.1f (%.1f)", mean(bmi), sd(bmi)),
+            `smokers, %`            = round(mean(smoker == "smoker") * 100, 1),
+            `college graduate, %`   = round(mean(education == "college graduate") * 100, 1),
+            `PIR, median`           = round(median(pir), 2),
+            `(nearly) daily alcohol, %` = round(mean(alcohol_cat == "(nearly) daily") * 100, 1)) %>%
+  pivot_longer(-sex, values_transform = as.character) %>%
+  pivot_wider(names_from = sex, values_from = value) %>%
+  kable()
+```
+
+# Crude (unadjusted) association
+
+```{r crude}
+model_crude <- lm(sbp ~ log2_lead, data = analysis)
+summary(model_crude)
+
+analysis %>%
+  ggplot(aes(x = lead, y = sbp)) +
+  geom_point(alpha = 0.15, size = 0.8) +
+  geom_smooth(method = "lm", color = "darkred") +
+  geom_smooth(method = "loess", color = "steelblue", se = FALSE, linetype = 2) +
+  scale_x_continuous(trans = "log2") +
+  theme_classic() +
+  labs(x = "blood lead (µg/dL, log2 scale)", y = "systolic blood pressure (mmHg)",
+       title = "Crude association",
+       subtitle = "red: linear fit; blue dashed: loess (checks linearity)")
+
+confint(model_crude)
+```
+
+# Adjusted models
+
+## Add the confounders one by one
+
+```{r stepwise}
+f_A <- sbp ~ log2_lead + age + sex + bmi + smoker + education + pir + marital_status + household_size
+
+models <- list(
+  "crude"               = lm(sbp ~ log2_lead, data = analysis),
+  "+ age"               = lm(sbp ~ log2_lead + age, data = analysis),
+  "+ sex"               = lm(sbp ~ log2_lead + age + sex, data = analysis),
+  "+ BMI"               = lm(sbp ~ log2_lead + age + sex + bmi, data = analysis),
+  "+ smoking"           = lm(sbp ~ log2_lead + age + sex + bmi + smoker, data = analysis),
+  "+ SES (block A)"     = lm(f_A, data = analysis)
+)
+
+lead_effect <- map_dfr(names(models), function(m) {
+  fit <- models[[m]]
+  ci  <- confint(fit)["log2_lead", ]
+  tibble(model = m,
+         estimate = coef(fit)["log2_lead"], lower = ci[1], upper = ci[2],
+         p_value  = summary(fit)$coefficients["log2_lead", "Pr(>|t|)"],
+         R2       = summary(fit)$r.squared)
+}) %>%
+  mutate(model = factor(model, levels = rev(names(models))))
+
+lead_effect %>%
+  mutate(across(c(estimate, lower, upper, R2), ~ round(.x, 3)),
+         p_value = signif(p_value, 2)) %>%
+  kable()
+
+lead_effect %>%
+  ggplot(aes(x = model, y = estimate, ymin = lower, ymax = upper)) +
+  geom_pointrange(color = "darkred") +
+  geom_hline(yintercept = 0, linetype = 2, color = "grey50") +
+  coord_flip() +
+  theme_classic() +
+  theme(axis.line.y = element_blank(), axis.ticks.y = element_blank()) +
+  labs(x = "", y = "change in systolic BP (mmHg) per doubling of blood lead (95% CI)",
+       title = "Effect of lead after adding block A confounders")
+```
+
+## The main model and coefficient plot
+
+```{r main_model}
+model_A <- lm(f_A, data = analysis)
+
+summary(model_A)
+cbind(estimate = coef(model_A), confint(model_A)) %>% round(3) %>% kable()
+
+# test of each variable as a whole (useful for factors with several levels)
+Anova(model_A, type = "II")
+```
+
+```{r coefficient_plot, fig.height = 5.5}
+coef_df <- as.data.frame(summary(model_A)$coefficients) %>%
+  rownames_to_column(var = "term") %>%
+  bind_cols(as.data.frame(confint(model_A))) %>%
+  filter(term != "(Intercept)") %>%
+  rename(
+    estimate = Estimate,
+    p_value  = `Pr(>|t|)`,
+    ci_low   = `2.5 %`,
+    ci_high  = `97.5 %`
+  ) %>%
+  mutate(
+    label = case_match(
+      term,
+      "log2_lead"                                ~ "Blood lead (per doubling)",
+      "age"                                      ~ "Age (per year)",
+      "sexfemale"                                ~ "Sex: female (vs. male)",
+      "bmi"                                      ~ "BMI (kg/m²)",
+      "smokersmoker"                             ~ "Smoker (vs. non-smoker)",
+      "education9-11th grade"                    ~ "Education: 9-11th grade (vs. < 9th)",
+      "educationhigh school"                     ~ "Education: high school (vs. < 9th)",
+      "educationsome college"                    ~ "Education: some college (vs. < 9th)",
+      "educationcollege graduate"                ~ "Education: college graduate (vs. < 9th)",
+      "pir"                                      ~ "Income-to-poverty ratio (PIR)",
+      "marital_statuswidowed/divorced/separated" ~ "Marital: widowed/divorced/separated (vs. married)",
+      "marital_statusnever married"              ~ "Marital: never married (vs. married)",
+      "household_size"                           ~ "Household size (per person)",
+      .default = term
+    ),
+    label = factor(label, levels = rev(unique(label))),
+    lead  = term == "log2_lead"
+  )
+
+ggplot(coef_df, aes(x = estimate, y = label, color = lead)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey55", linewidth = 0.7) +
+  geom_errorbar(aes(xmin = ci_low, xmax = ci_high), width = 0.2, linewidth = 0.9,
+                orientation = "y") +
+  geom_point(size = 3) +
+  scale_color_manual(values = c(`FALSE` = "#1b4f72", `TRUE` = "darkred"), guide = "none") +
+  theme_classic(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.4),
+    axis.ticks.y = element_blank()
+  ) +
+  labs(
+    title = "Adjusted effects on systolic blood pressure (block A model)",
+    x = "Change in systolic blood pressure (mmHg, 95% CI)",
+    y = NULL
+  )
+```
+
+# Check the model assumptions
+
+## Diagnostic plots (linearity, normality, equal variance)
+
+```{r diagnostics, fig.width = 8, fig.height = 7}
+par(mfrow = c(2, 2))
+plot(model_A)
+par(mfrow = c(1, 1))
+```
+
+## Multicollinearity
+
+```{r vif}
+vif(model_A)
+```
+
+## Influential observations (Cook's distance)
+
+```{r cooks}
+cooksd_A <- cooks.distance(model_A)
+sum(cooksd_A > 0.5)                    # strongly influential
+sum(cooksd_A > 4 / nobs(model_A))      # rule of thumb 4/n (strict)
+
+model_A_no_infl <- lm(f_A, data = analysis[cooksd_A <= 4 / nobs(model_A), ])
+cbind(block_A = coef(model_A), without_influential = coef(model_A_no_infl))["log2_lead", ] %>% round(3)
+
+# extra numbers for the Results section
+median(analysis$lead); quantile(analysis$lead, c(.25, .75))   
+mean(analysis$sbp); sd(analysis$sbp)                          
+max(cooksd_A)                                                 
+round(100 * mean(cooksd_A > 4 / nobs(model_A)), 1)            # 5.6 %
+r <- residuals(model_A); mean((r - mean(r))^3) / sd(r)^3      # skewness ~0.58
+```
+
+# Does the effect of lead differ between men and women? (interaction)
+
+Women can release lead from their bones after menopause, and lead and BP differ by sex. So we test whether the lead effect differs between men and women.
+
+```{r interaction}
+model_A_int <- lm(update(f_A, . ~ . + log2_lead:sex), data = analysis)
+summary(model_A_int)$coefficients["log2_lead:sexfemale", ]
+
+# does the interaction improve the model? (partial F-test)
+anova(model_A, model_A_int)
+
+# the lead effect in each sex directly (same model, written differently)
+model_A_by_sex <- lm(update(f_A, . ~ . - log2_lead + log2_lead:sex), data = analysis)
+lead_by_sex <- cbind(estimate = coef(model_A_by_sex), confint(model_A_by_sex)) %>%
+  as.data.frame() %>%
+  rownames_to_column("term") %>%
+  filter(str_detect(term, "log2_lead")) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+kable(lead_by_sex)
+```
+
+# Visualise the result: predicted blood pressure by sex
+
+
+```{r prediction_plot}
+lead_grid_A <- seq(quantile(analysis$lead, 0.01), quantile(analysis$lead, 0.99), length.out = 100)
+
+typical_A <- analysis %>%
+  summarise(across(c(age, bmi, pir, household_size), mean)) %>%
+  mutate(
+    smoker         = factor(levels(analysis$smoker)[1], levels = levels(analysis$smoker)),
+    education      = factor(levels(analysis$education)[1], levels = levels(analysis$education)),
+    marital_status = factor(levels(analysis$marital_status)[1], levels = levels(analysis$marital_status))
+  )
+
+pred_A <- expand_grid(
+  lead = lead_grid_A,
+  sex  = factor(c("male", "female"), levels = c("male", "female"))
+) %>%
+  mutate(log2_lead = log2(lead)) %>%
+  bind_cols(typical_A[rep(1, 200), ])
+
+pred_A <- bind_cols(pred_A, as_tibble(predict(model_A_int, newdata = pred_A, interval = "confidence")))
+
+ggplot() +
+  geom_point(data = analysis, aes(x = lead, y = sbp, color = sex), alpha = 0.08, size = 0.6) +
+  geom_ribbon(data = pred_A, aes(x = lead, ymin = lwr, ymax = upr, fill = sex), alpha = 0.3) +
+  geom_line(data = pred_A, aes(x = lead, y = fit, color = sex), linewidth = 1) +
+  scale_x_continuous(trans = "log2") +
+  coord_cartesian(ylim = c(90, 170)) +
+  scale_color_manual(values = c(male = "#2E9FDF", female = "#E7298A")) +
+  scale_fill_manual(values = c(male = "#2E9FDF", female = "#E7298A")) +
+  theme_classic() +
+  labs(
+    x = "blood lead (µg/dL, log2 scale)",
+    y = "systolic blood pressure (mmHg)",
+    color = "", fill = "",
+    title = "Adjusted association between blood lead and systolic BP (block A)",
+    subtitle = "Lines: predicted SBP (95% CI) with interaction by sex"
+  )
+```
+
+# Sensitivity analyses (for all the features)
+
+```{r sensitivity}
+model_A_log <- lm(update(f_A, log(sbp) ~ .), data = analysis)
+f_AB  <- update(f_A,  . ~ . + alcohol_cat + ethnicity + born_usa + log2_cadmium)
+f_ABC <- update(f_AB, . ~ . + cholesterol + hdl + hba1c + log2_creatinine + log2_crp)
+
+sens_A <- list(
+  "main model (block A)"                          = model_A,
+  "+ alcohol, ethnicity, birth, cadmium (block B)" = lm(f_AB, data = analysis),
+  "+ block B + clinical variables (block C)"     = lm(f_ABC, data = analysis),
+  "log10(cotinine) instead of smoker"            = lm(update(f_A, . ~ . - smoker + log10_cotinine), data = analysis),
+  "without influential points (4/n)"             = model_A_no_infl,
+  "log(SBP) outcome (% per doubling)"            = model_A_log
+)
+
+sens_table <- map_dfr(names(sens_A), function(m) {
+  fit <- sens_A[[m]]
+  ci  <- confint(fit)["log2_lead", ]
+  est <- c(coef(fit)["log2_lead"], ci)
+  if (str_detect(m, "log\\(SBP\\)")) est <- (exp(est) - 1) * 100
+  tibble(
+    analysis = m,
+    n        = nobs(fit),
+    estimate = round(est[1], 2),
+    lower    = round(est[2], 2),
+    upper    = round(est[3], 2),
+    p_value  = signif(summary(fit)$coefficients["log2_lead", "Pr(>|t|)"], 2)
+  )
+})
+kable(sens_table)
+
+table_lead <- bind_rows(
+  lead_effect %>%
+    mutate(model = as.character(model)) %>%
+    select(model, estimate, lower, upper, p_value),
+  sens_table %>%
+    filter(analysis != "main model (block A)") %>%
+    rename(model = analysis) %>%
+    select(model, estimate, lower, upper, p_value)
+) %>%
+  mutate(across(c(estimate, lower, upper), ~ round(.x, 2)),
+         p_value = signif(p_value, 2))
+kable(table_lead)
+```
+
+### PART 3: multiple tesing ###
+```{r}
+library(dplyr)
+library(broom)
+library(ggplot2)
+```
+
+```{r}
+# Convert text columns to a factor
+analysis <- analysis |> mutate(across(where(is.character), factor))
+
+uitkomst      <- "sbp"
+blootstelling <- "log2_lead"   # effect = verschil in sbp per verdubbeling van lood
+
+covariaten <- c("age", "sex", "bmi", "height", "smoker", "log10_cotinine",
+                "marital_status", "education", "pir", "household_size",
+                "ethnicity", "born_usa", "alcohol_cat", "cholesterol", "hdl",
+                "hba1c", "diabetes", "log2_creatinine", "log2_crp")
+```
+
+```{r}
+# The same people in all models
+gebruikt <- c(uitkomst, blootstelling, covariaten)
+cc <- analysis[complete.cases(analysis[, gebruikt]), ]
+nrow(cc) #check 
+```
+
+```{r}
+model_crude <- lm(sbp ~ log2_lead, data = cc)
+
+summary(model_crude)
+confint(model_crude)
+```
+
+```{r}
+# 1. Crude model
+model_crude <- lm(sbp ~ log2_lead, data = cc)
+
+effect_crude <- coef(model_crude)["log2_lead"]
+
+# 2. Investigate potential confounders
+confounding <- bind_rows(lapply(covariaten, function(v) {
+  
+  # Model: SBP ~ lead + possible confounder
+  m <- lm(as.formula(
+    paste("sbp ~ log2_lead +", v)
+  ), data = cc)
+  
+  # Model: lead ~ possible confounder
+  m_exposure <- lm(as.formula(
+    paste("log2_lead ~", v)
+  ), data = cc)
+  
+  # P-value of the covariate for blood pressure
+  p_outcome <- drop1(m, test = "F")[v, "Pr(>F)"]
+  
+  # P-value of the covariate for lead concentration
+  p_exposure <- drop1(m_exposure, test = "F")[v, "Pr(>F)"]
+  
+  # Corrected lead effect
+  effect_adjusted <- coef(m)["log2_lead"]
+  
+  # Confidence Interval
+  ci <- confint(m)["log2_lead", ]
+  
+  # Percentage change
+  verandering <- 100 *
+    (effect_adjusted - effect_crude) / effect_crude
+  
+  data.frame(
+    covariaat = v,
+    p_bloeddruk = p_outcome,
+    p_lood = p_exposure,
+    effect_crude = effect_crude,
+    effect_gecorrigeerd = effect_adjusted,
+    ci_laag = ci[1],
+    ci_hoog = ci[2],
+    procent_verandering = verandering,
+    confounder = abs(verandering) >= 10
+  )
+  
+}))
+
+print(confounding, digits = 3)
+```
+
+# Holm correction 
+```{r}
+confounding$p_bloeddruk_holm <- p.adjust(
+  confounding$p_bloeddruk,
+  method = "holm"
+)
+
+confounding$p_lood_holm <- p.adjust(
+  confounding$p_lood,
+  method = "holm"
+)
+
+# Significant after Holm correction
+confounding$significant_bloeddruk <-
+  confounding$p_bloeddruk_holm < 0.05
+
+confounding$significant_lood <-
+  confounding$p_lood_holm < 0.05
+
+print(confounding, digits = 3)
+```
+
+```{r}
+# Model 1: uncorrected
+m1 <- lm(sbp ~ log2_lead, data = cc)
+
+# Model 2: adjusted for confounders
+m2 <- lm(sbp ~ log2_lead + age, data = cc)
+
+# Model 3: More Comprehensive Corrected Model
+m3 <- lm(sbp ~ log2_lead + age + sex + bmi +
+           log10_cotinine, data = cc)
+```
+
+```{r}
+modellen <- list(
+  "Crude" = m1,
+  "corrected for age" = m2,
+  "Multivariant model" = m3
+)
+
+vergelijking <- bind_rows(lapply(names(modellen), function(n) {
+  
+  m <- modellen[[n]]
+  ci <- confint(m)["log2_lead", ]
+  
+  data.frame(
+    model = n,
+    effect = coef(m)["log2_lead"],
+    ci_laag = ci[1],
+    ci_hoog = ci[2],
+    p_waarde = summary(m)$coefficients[
+      "log2_lead", "Pr(>|t|)"
+    ],
+    n = nobs(m)
+  )
+}))
+
+print(vergelijking, digits = 3)
+
+summary(m3)
+```
+
+```{r}
+ggplot(vergelijking,
+       aes(x = effect, y = model)) +
+  
+  geom_point(size = 3) +
+  
+  geom_errorbarh(
+    aes(xmin = ci_laag, xmax = ci_hoog),
+    height = 0.2
+  ) +
+  
+  geom_vline(xintercept = 0,
+             linetype = "dashed") +
+  
+  labs(
+    title = "Crude and associated effect of lead",
+    x = "Effect on systolic blood pressure (95% BI)",
+    y = "Regressionmodel"
+  ) +
+  
+  theme_minimal()
+```
+
+```{r}
+ggplot(confounding,
+       aes(x = reorder(covariaat, procent_verandering),
+           y = procent_verandering)) +
+  
+  geom_col() +
+  
+  geom_hline(yintercept = 10,
+             linetype = "dashed") +
+  
+  geom_hline(yintercept = -10,
+             linetype = "dashed") +
+  
+  coord_flip() +
+  
+  labs(
+    title = "Change in the leadeffect after correction",
+    x = "Possible confounder",
+    y = "Change in the effect (%)"
+  ) +
+  
+  theme_minimal()
+```
+
